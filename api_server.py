@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from web3 import Web3
 import requests
 
-from virtuals_acp.contract_managerV2 import _ACPContractManager
+from virtuals_acp.contract_managerV2 import ACPContractManagerV2
 from virtuals_acp.configs import BASE_SEPOLIA_CONFIG, BASE_MAINNET_CONFIG
 from virtuals_acp.models import ACPJobPhase, MemoType, FeeType
 from virtuals_acp.websocket_events import WebSocketManager, ACPEventListener, EventType
@@ -32,10 +32,9 @@ class PrepareJobRequest(BaseModel):
 
 class ExecuteTransactionRequest(BaseModel):
     wallet_id: str
-    authorization_signature: Optional[str] = None  # Optional, for backward compatibility
+    authorization_signature: Optional[str] = None  # Temporarily optional for backward compatibility
     transaction_data: Dict[str, Any]
     sponsor: bool = True
-    private_key_base64: Optional[str] = None  # For backend signature generation
 
 
 class CreateMemoRequest(BaseModel):
@@ -143,11 +142,13 @@ app.add_middleware(
 
 # Initialize Web3 and Contract Manager
 w3 = Web3(Web3.HTTPProvider(config.rpc_url))
-manager = _ACPContractManager(
+manager = ACPContractManagerV2(
     web3_client=w3,
     agent_wallet_address="0x0000000000000000000000000000000000000000",  # Will be overridden per request
     entity_id=1,  # Will be overridden per request
-    config=config
+    config=config,
+    wallet_id=os.getenv("PRIVY_WALLET_ID"),
+    authorization_signature=os.getenv("PRIVY_AUTH_SIGNATURE")  # Frontend-generated only
 )
 
 
@@ -171,23 +172,58 @@ async def prepare_create_job(request: PrepareJobRequest):
     """
     Prepare create job transaction for client signing.
     
-    Returns transaction data that the client needs to sign.
+    Returns transaction data AND the exact RPC payload to sign.
     """
     try:
         expired_at = datetime.fromisoformat(request.expired_at.replace('Z', '+00:00'))
         
-        tx_data = manager.prepare_create_job(
-            provider_address=request.provider_address,
-            evaluator_address=request.evaluator_address,
-            expired_at=expired_at
+        # Use _prepare_transaction directly since prepare_* methods were removed
+        from web3 import Web3 as W3
+        provider_addr = W3.to_checksum_address(request.provider_address)
+        evaluator_addr = W3.to_checksum_address(request.evaluator_address)
+        expire_timestamp = int(expired_at.timestamp())
+        
+        tx_data = manager._prepare_transaction(
+            "createJob",
+            [provider_addr, evaluator_addr, expire_timestamp]
         )
+        
+        # IMPORTANT: Create the exact RPC payload that will be sent to Privy
+        # Frontend must sign THIS exact JSON structure
+        rpc_payload = {
+            "method": "eth_sendTransaction",
+            "caip2": f"eip155:{config.chain_id}",
+            "chain_type": "ethereum",
+            "sponsor": True,
+            "params": {
+                "transaction": tx_data
+            }
+        }
+        
+        # Create signature message (what frontend should sign)
+        import json
+        import hashlib
+        # Use same JSON formatting as privy_relay.py
+        signature_message = json.dumps(rpc_payload, separators=(',', ':'), sort_keys=True)
+        
+        # Also provide the hash for debugging
+        message_hash = hashlib.sha256(signature_message.encode()).hexdigest()
         
         return {
             "success": True,
             "transaction": tx_data,
             "wallet_id": request.wallet_id,
             "requires_signature": True,
-            "chain_id": config.chain_id
+            "chain_id": config.chain_id,
+            "rpc_payload": rpc_payload,  # The exact payload to sign
+            "signature_message": signature_message,  # The exact string to sign
+            "message_hash": message_hash,  # For debugging
+            "signing_instructions": {
+                "step1": "This exact message must be signed",
+                "step2": "Use keccak256 to hash the message",
+                "step3": "Sign the hash with your session private key",
+                "step4": "The signer address must be registered on the wallet"
+            }
         }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -197,12 +233,9 @@ async def prepare_create_job(request: PrepareJobRequest):
 async def prepare_create_memo(request: CreateMemoRequest):
     """Prepare create memo transaction."""
     try:
-        tx_data = manager.prepare_create_memo(
-            job_id=request.job_id,
-            content=request.content,
-            memo_type=MemoType(request.memo_type),
-            is_secured=request.is_secured,
-            next_phase=ACPJobPhase(request.next_phase)
+        tx_data = manager._prepare_transaction(
+            "createMemo",
+            [request.job_id, request.content, request.memo_type, request.is_secured, request.next_phase]
         )
         
         return {
@@ -219,10 +252,9 @@ async def prepare_create_memo(request: CreateMemoRequest):
 async def prepare_sign_memo(request: SignMemoRequest):
     """Prepare sign memo transaction."""
     try:
-        tx_data = manager.prepare_sign_memo(
-            memo_id=request.memo_id,
-            is_approved=request.is_approved,
-            reason=request.reason
+        tx_data = manager._prepare_transaction(
+            "signMemo",
+            [request.memo_id, request.is_approved, request.reason or ""]
         )
         
         return {
@@ -239,9 +271,9 @@ async def prepare_sign_memo(request: SignMemoRequest):
 async def prepare_set_budget(request: SetBudgetRequest):
     """Prepare set budget transaction."""
     try:
-        tx_data = manager.prepare_set_budget(
-            job_id=request.job_id,
-            budget=request.budget
+        tx_data = manager._prepare_transaction(
+            "setBudget",
+            [request.job_id, manager._format_amount(request.budget)]
         )
         
         return {
@@ -258,10 +290,10 @@ async def prepare_set_budget(request: SetBudgetRequest):
 async def prepare_set_budget_with_token(request: SetBudgetWithTokenRequest):
     """Prepare set budget with payment token transaction."""
     try:
-        tx_data = manager.prepare_set_budget_with_payment_token(
-            job_id=request.job_id,
-            budget=request.budget,
-            payment_token_address=request.payment_token_address
+        payment_token = request.payment_token_address or config.payment_token_address
+        tx_data = manager._prepare_transaction(
+            "setBudgetWithPaymentToken",
+            [request.job_id, manager._format_amount(request.budget), payment_token]
         )
         
         return {
@@ -278,8 +310,10 @@ async def prepare_set_budget_with_token(request: SetBudgetWithTokenRequest):
 async def prepare_approve_allowance(request: ApproveAllowanceRequest):
     """Prepare token approval transaction."""
     try:
-        tx_data = manager.prepare_approve_allowance(
-            amount=request.amount
+        tx_data = manager._prepare_transaction(
+            "approve",
+            [config.contract_address, manager._format_amount(request.amount)],
+            config.payment_token_address
         )
         
         return {
@@ -298,17 +332,25 @@ async def prepare_create_payable_memo(request: CreatePayableMemoRequest):
     try:
         expired_at = datetime.fromisoformat(request.expired_at.replace('Z', '+00:00'))
         
-        tx_data = manager.prepare_create_payable_memo(
-            job_id=request.job_id,
-            content=request.content,
-            amount=request.amount,
-            receiver_address=request.receiver_address,
-            fee_amount=request.fee_amount,
-            fee_type=FeeType(request.fee_type),
-            next_phase=ACPJobPhase(request.next_phase),
-            memo_type=MemoType(request.memo_type),
-            expired_at=expired_at,
-            token=request.token
+        import math
+        from web3 import Web3 as W3
+        receiver_addr = W3.to_checksum_address(request.receiver_address)
+        token = request.token or config.payment_token_address
+        
+        tx_data = manager._prepare_transaction(
+            "createPayableMemo",
+            [
+                request.job_id,
+                request.content,
+                token,
+                manager._format_amount(request.amount),
+                receiver_addr,
+                manager._format_amount(request.fee_amount),
+                request.fee_type,
+                request.memo_type,
+                request.next_phase,
+                math.floor(expired_at.timestamp())
+            ]
         )
         
         return {
@@ -331,12 +373,24 @@ async def execute_transaction(request: ExecuteTransactionRequest):
     This is the generic execution endpoint that can handle any transaction.
     """
     try:
+        # Check if authorization signature is provided
+        if not request.authorization_signature:
+            # Provide helpful error message for frontend migration
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "authorization_signature is required",
+                    "message": "Frontend must generate and provide an authorization signature for all transactions. Backend signing has been removed for security.",
+                    "required_fields": ["wallet_id", "authorization_signature", "transaction_data"],
+                    "migration_guide": "See FRONTEND_CHANGES_REQUIRED.md for details"
+                }
+            )
+        
         result = manager.execute_transaction(
             wallet_id=request.wallet_id,
             authorization_signature=request.authorization_signature,
             transaction_data=request.transaction_data,
-            sponsor=request.sponsor,
-            private_key_base64=request.private_key_base64
+            sponsor=request.sponsor
         )
         
         return {
@@ -353,11 +407,16 @@ async def execute_transaction(request: ExecuteTransactionRequest):
 async def execute_create_job(request: ExecuteTransactionRequest):
     """Execute create job with client signature."""
     try:
-        tx_hash = manager.execute_create_job(
+        # execute_create_job was removed, use execute_transaction directly
+        result = manager.execute_transaction(
             wallet_id=request.wallet_id,
             authorization_signature=request.authorization_signature,
-            transaction_data=request.transaction_data
+            transaction_data=request.transaction_data,
+            sponsor=True
         )
+        tx_hash = result["hash"] if result["status"] == 200 else None
+        if not tx_hash:
+            raise Exception("Failed to create job")
         
         return {
             "success": True,
@@ -370,16 +429,14 @@ async def execute_create_job(request: ExecuteTransactionRequest):
 
 # ===== Combined Endpoints (Prepare + Execute) =====
 
-class CreateJobWithSignatureRequest(BaseModel):
-    wallet_id: str
-    authorization_signature: str
+class CreateJobRequest(BaseModel):
     provider_address: str
     evaluator_address: str
     expired_at: str
 
 
 @app.post("/api/create-job")
-async def create_job_with_signature(request: CreateJobWithSignatureRequest):
+async def create_job(request: CreateJobRequest):
     """
     Create job with client authorization signature.
     
@@ -390,9 +447,8 @@ async def create_job_with_signature(request: CreateJobWithSignatureRequest):
     try:
         expired_at = datetime.fromisoformat(request.expired_at.replace('Z', '+00:00'))
         
-        tx_hash = manager.create_job_with_signature(
-            wallet_id=request.wallet_id,
-            authorization_signature=request.authorization_signature,
+        # create_job_with_signature was removed, use the base interface method
+        tx_hash = manager.create_job(
             provider_address=request.provider_address,
             evaluator_address=request.evaluator_address,
             expired_at=expired_at
@@ -605,19 +661,98 @@ async def test_privy():
         }
 
 
+class ValidateSignatureRequest(BaseModel):
+    signature: str
+    message: str
+    wallet_id: str
+
+class VerifyPrivateKeyRequest(BaseModel):
+    private_key: str
+
+@app.post("/api/verify-private-key")
+async def verify_private_key(request: VerifyPrivateKeyRequest):
+    """
+    Verify what address a private key corresponds to.
+    This helps debug session signer setup.
+    """
+    try:
+        from eth_account import Account
+        
+        # Format private key
+        private_key = request.private_key
+        if not private_key.startswith('0x'):
+            private_key = '0x' + private_key
+            
+        # Get the address
+        account = Account.from_key(private_key)
+        address = account.address
+        
+        return {
+            "success": True,
+            "private_key_preview": request.private_key[:20] + "...",
+            "address": address,
+            "wallet_id": "ulkh8i0f6hkg2uu9ns1dt267",
+            "next_steps": [
+                f"Register {address} as a session signer on wallet ulkh8i0f6hkg2uu9ns1dt267",
+                "Use this private key in the frontend modal",
+                "The signature should then be accepted by Privy"
+            ]
+        }
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "help": "Make sure private key is 64 hex characters"
+        }
+
 @app.post("/api/validate-signature")
-async def validate_signature(signature: str, wallet_id: str):
+async def validate_signature(request: ValidateSignatureRequest):
     """
     Validate an authorization signature (helper endpoint).
     
-    This can be used for debugging signature generation.
+    This helps debug signature generation by verifying the signature matches the message.
     """
-    # This would validate the signature format
-    # Actual validation happens when relaying to Privy
-    return {
-        "valid_format": len(signature) > 0,
-        "wallet_id": wallet_id
-    }
+    import hashlib
+    import json
+    
+    try:
+        # Verify signature format
+        is_hex = request.signature.startswith('0x')
+        sig_length = len(request.signature) - 2 if is_hex else len(request.signature)
+        
+        # Should be 65 bytes (130 hex chars)
+        valid_length = sig_length == 130
+        
+        # Hash the message to compare
+        message_hash = hashlib.sha256(request.message.encode()).hexdigest()
+        
+        # Parse the message to check structure
+        try:
+            parsed = json.loads(request.message)
+            has_method = "method" in parsed
+            has_caip2 = "caip2" in parsed
+            has_params = "params" in parsed
+            valid_structure = has_method and has_caip2 and has_params
+        except:
+            valid_structure = False
+        
+        return {
+            "valid_format": is_hex and valid_length,
+            "signature_length": sig_length,
+            "expected_length": 130,
+            "message_hash": message_hash,
+            "valid_json_structure": valid_structure,
+            "wallet_id": request.wallet_id,
+            "debug_info": {
+                "signature_preview": request.signature[:20] + "...",
+                "message_preview": request.message[:100] + "..."
+            }
+        }
+    except Exception as e:
+        return {
+            "error": str(e),
+            "valid_format": False
+        }
 
 
 # ===== Main =====

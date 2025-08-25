@@ -27,6 +27,9 @@ from .job import ACPJob
 from .offering import ACPJobOffering
 from .memo import ACPMemo
 from .abi import ACP_ABI, ERC20_ABI
+from .base_contract_manager import BaseACPContractManager
+from .contract_manager import ACPContractManager
+from .contract_managerV2 import ACPContractManagerV2
 
 __all__ = [
     "VirtualsACP",
@@ -51,6 +54,9 @@ __all__ = [
     "ACPAgentSort",
     "ACPGraduationStatus",
     "ACPOnlineStatus",
+    "BaseACPContractManager",
+    "ACPContractManager",
+    "ACPContractManagerV2",
 ]
 
 __version__ = "0.1.0"
