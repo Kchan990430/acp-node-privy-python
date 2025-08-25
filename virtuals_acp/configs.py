@@ -1,6 +1,6 @@
 # virtuals_acp/configs.py
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Optional
 
 ChainEnv = Literal["base-sepolia", "base"]
 
@@ -13,8 +13,19 @@ class ACPContractConfig:
     payment_token_address: str
     payment_token_decimals: int
     acp_api_url: str
+    # Legacy Alchemy fields (kept for backward compatibility)
     alchemy_policy_id: str
     alchemy_base_url: str
+    # New Privy fields
+    privy_app_id: Optional[str] = None
+    privy_app_secret: Optional[str] = None
+    privy_wallet_id: Optional[str] = None
+    # Pimlico fields for gas sponsorship
+    pimlico_bundler_url: Optional[str] = None
+    pimlico_paymaster_url: Optional[str] = None
+    # Feature flags
+    enable_gas_sponsorship: bool = False
+    use_privy: bool = False  # Toggle between Alchemy and Privy
 
 # Configuration for Base Sepolia
 BASE_SEPOLIA_CONFIG = ACPContractConfig(
@@ -27,6 +38,15 @@ BASE_SEPOLIA_CONFIG = ACPContractConfig(
     alchemy_base_url="https://alchemy-proxy.virtuals.io/api/proxy/wallet",
     alchemy_policy_id="186aaa4a-5f57-4156-83fb-e456365a8820",
     acp_api_url="https://acpx.virtuals.gg/api",
+    # Privy configuration (optional - will be set via environment variables)
+    privy_app_id=None,  # Set via PRIVY_APP_ID env var
+    privy_app_secret=None,  # Set via PRIVY_APP_SECRET env var
+    privy_wallet_id=None,  # Set via PRIVY_WALLET_ID env var
+    # Pimlico configuration for gas sponsorship
+    pimlico_bundler_url="https://api.pimlico.io/v2/base-sepolia/rpc?apikey=YOUR_API_KEY",
+    pimlico_paymaster_url="https://api.pimlico.io/v2/base-sepolia/rpc?apikey=YOUR_API_KEY",
+    enable_gas_sponsorship=False,  # Enable via env var or config
+    use_privy=False,  # Set to True to use Privy instead of Alchemy
 )
 
 # Configuration for Base Mainnet
@@ -40,6 +60,15 @@ BASE_MAINNET_CONFIG = ACPContractConfig(
     alchemy_base_url="https://alchemy-proxy-prod.virtuals.io/api/proxy/wallet",
     alchemy_policy_id="186aaa4a-5f57-4156-83fb-e456365a8820",
     acp_api_url="https://acpx.virtuals.io/api", # PROD
+    # Privy configuration (optional - will be set via environment variables)
+    privy_app_id=None,  # Set via PRIVY_APP_ID env var
+    privy_app_secret=None,  # Set via PRIVY_APP_SECRET env var
+    privy_wallet_id=None,  # Set via PRIVY_WALLET_ID env var
+    # Pimlico configuration for gas sponsorship
+    pimlico_bundler_url="https://api.pimlico.io/v2/base/rpc?apikey=YOUR_API_KEY",
+    pimlico_paymaster_url="https://api.pimlico.io/v2/base/rpc?apikey=YOUR_API_KEY",
+    enable_gas_sponsorship=False,  # Enable via env var or config
+    use_privy=False,  # Set to True to use Privy instead of Alchemy
 )
 
 # Define the default configuration for the SDK
